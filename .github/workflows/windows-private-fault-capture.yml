@@ -1,0 +1,185 @@
+name: Windows private fault capture
+
+on:
+  push:
+    branches:
+      - research/msquic-135352-dump
+    paths:
+      - '.github/workflows/windows-private-fault-capture.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  capture:
+    runs-on: windows-latest
+    timeout-minutes: 55
+    env:
+      GATEWAY_URL: https://generator-adapters-jamie-attempt.trycloudflare.com
+      OIDC_AUDIENCE: msquic-dump-gateway-v1
+      SOURCE_SHA256: 71e97a7783241f648035d7ebe8ec6134de8a8b9c14ba1e3856b93874e703791a
+      RUNTIME_PACKAGE_SHA256: 1078cb1b159bb7936fd5671ec9ff73f9352f55efb74a49c4672391f7167e9746
+      MSQUIC_SHA256: 5048afe18f0269735b89913785eee8bc4b33f43dc6341e5a639f30fdae18fcee
+      MSQUIC_FILE_VERSION: 2.5.12.163782066
+
+    steps:
+      - name: Fetch private source through GitHub OIDC
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $oidc = Invoke-RestMethod -Headers @{ Authorization = "bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN" } -Uri "$env:ACTIONS_ID_TOKEN_REQUEST_URL&audience=$env:OIDC_AUDIENCE"
+          Invoke-WebRequest -UseBasicParsing -Headers @{ Authorization = "Bearer $($oidc.value)" } -Uri "$env:GATEWAY_URL/source" -OutFile stock_cid_crash.c
+          $hash = (Get-FileHash stock_cid_crash.c -Algorithm SHA256).Hash.ToLowerInvariant()
+          "SOURCE_BYTES=$((Get-Item stock_cid_crash.c).Length)" | Set-Content source-receipt.txt
+          "SOURCE_SHA256=$hash" | Add-Content source-receipt.txt
+          if ($hash -ne $env:SOURCE_SHA256) { throw "private source hash mismatch: $hash" }
+
+      - name: Acquire exact official current runtime DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://api.nuget.org/v3-flatcontainer/microsoft.netcore.app.runtime.win-x64/11.0.1/microsoft.netcore.app.runtime.win-x64.11.0.1.nupkg'
+          Invoke-WebRequest -UseBasicParsing $url -OutFile runtime.nupkg
+          Copy-Item runtime.nupkg runtime.zip
+          Expand-Archive -Path runtime.zip -DestinationPath runtime -Force
+          Copy-Item runtime/runtimes/win-x64/native/msquic.dll ./msquic.dll -Force
+          $pkgHash = (Get-FileHash runtime.nupkg -Algorithm SHA256).Hash.ToLowerInvariant()
+          $dllHash = (Get-FileHash msquic.dll -Algorithm SHA256).Hash.ToLowerInvariant()
+          $vi = (Get-Item msquic.dll).VersionInfo
+          @(
+            "RUNTIME_PACKAGE_URL=$url"
+            "RUNTIME_PACKAGE_BYTES=$((Get-Item runtime.nupkg).Length)"
+            "RUNTIME_PACKAGE_SHA256=$pkgHash"
+            "MSQUIC_BYTES=$((Get-Item msquic.dll).Length)"
+            "MSQUIC_SHA256=$dllHash"
+            "MSQUIC_FILE_VERSION=$($vi.FileVersion)"
+            "MSQUIC_PRODUCT_VERSION=$($vi.ProductVersion)"
+          ) | Set-Content official-artifact-receipt.txt -Encoding ascii
+          if ($pkgHash -ne $env:RUNTIME_PACKAGE_SHA256) { throw 'runtime package hash mismatch' }
+          if ($dllHash -ne $env:MSQUIC_SHA256) { throw 'msquic.dll hash mismatch' }
+          if ($vi.FileVersion -ne $env:MSQUIC_FILE_VERSION) { throw "unexpected FileVersion $($vi.FileVersion)" }
+
+      - name: Build harness with Microsoft C compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ toolchain not found' }
+          $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $cmd = "`"$devcmd`" -arch=x64 -host_arch=x64 && cl /nologo /W4 /O2 /MT /Zi /Fe:stock_cid_crash.exe stock_cid_crash.c /link /DEBUG:FULL"
+          cmd.exe /d /s /c $cmd 2>&1 | Tee-Object build.log
+          if ($LASTEXITCODE -ne 0) { throw "cl failed: $LASTEXITCODE" }
+          Get-FileHash stock_cid_crash.c,stock_cid_crash.exe,stock_cid_crash.pdb -Algorithm SHA256 | Format-Table -AutoSize | Out-String | Set-Content harness-hashes.txt
+
+      - name: Install Debugging Tools for Windows when absent
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $debugDir = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64"
+          $gflags = Join-Path $debugDir 'gflags.exe'
+          $cdb = Join-Path $debugDir 'cdb.exe'
+          if (-not (Test-Path $gflags) -or -not (Test-Path $cdb)) {
+            $installer = Join-Path $env:TEMP 'winsdksetup.exe'
+            Invoke-WebRequest -UseBasicParsing 'https://go.microsoft.com/fwlink/?linkid=2389013' -OutFile $installer
+            $sig = Get-AuthenticodeSignature $installer
+            if ($sig.Status -ne 'Valid') { throw "Windows SDK installer signature status: $($sig.Status)" }
+            $args = @('/features','OptionId.WindowsDesktopDebuggers','/quiet','/norestart','/ceip','off')
+            $p = Start-Process $installer -ArgumentList $args -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "Windows SDK debugger install failed: $($p.ExitCode)" }
+          }
+          if (-not (Test-Path $gflags)) { throw 'gflags.exe missing after install' }
+          if (-not (Test-Path $cdb)) { throw 'cdb.exe missing after install' }
+          @("GFLAGS=$gflags","CDB=$cdb") | Set-Content debugger-tools.txt
+          Get-FileHash $gflags,$cdb -Algorithm SHA256 | Format-Table -AutoSize | Out-String | Add-Content debugger-tools.txt
+
+      - name: Acquire signed Microsoft ProcDump
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest -UseBasicParsing 'https://download.sysinternals.com/files/Procdump.zip' -OutFile procdump.zip
+          Expand-Archive procdump.zip -DestinationPath procdump -Force
+          $pd = Resolve-Path procdump/procdump64.exe
+          $sig = Get-AuthenticodeSignature $pd
+          if ($sig.Status -ne 'Valid') { throw "ProcDump signature status: $($sig.Status)" }
+          Get-FileHash procdump.zip,$pd -Algorithm SHA256 | Format-Table -AutoSize | Out-String | Set-Content procdump-receipt.txt
+
+      - name: Capture current-DLL fault under Full PageHeap
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force dumps | Out-Null
+          $debugDir = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64"
+          $gflags = Join-Path $debugDir 'gflags.exe'
+          $pd = Resolve-Path procdump/procdump64.exe
+          & $gflags /p /enable stock_cid_crash.exe /full 2>&1 | Tee-Object gflags-enable.log
+          & $gflags /p 2>&1 | Tee-Object gflags-query.log
+          & $pd -accepteula -ma -e 1 -x (Resolve-Path dumps) .\stock_cid_crash.exe *>&1 | Tee-Object procdump-run.log
+          "PROCDUMP_EXIT=$LASTEXITCODE" | Add-Content procdump-run.log
+          $dumps = @(Get-ChildItem dumps -Filter *.dmp -File | Sort-Object LastWriteTimeUtc)
+          Get-ChildItem dumps -Force | Format-List * | Out-String | Set-Content dump-directory.txt
+          if ($dumps.Count -eq 0) { throw 'No crash dump was captured' }
+          $dump = $dumps[-1]
+          @(
+            "DUMP_PATH=$($dump.FullName)"
+            "DUMP_BYTES=$($dump.Length)"
+            "DUMP_SHA256=$((Get-FileHash $dump.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
+          ) | Set-Content selected-dump.txt
+
+      - name: Produce symbol-resolved fault analysis
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+          $dump = Get-ChildItem dumps -Filter *.dmp -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
+          if ($dump -and (Test-Path $cdb)) {
+            $commands = '.sympath srv*C:\symbols*https://msdl.microsoft.com/download/symbols; .reload /f; .ecxr; r; kv; lmvm msquic; !analyze -v; q'
+            & $cdb -z $dump.FullName -c $commands 2>&1 | Tee-Object cdb-analysis.txt
+            "CDB_EXIT=$LASTEXITCODE" | Add-Content cdb-analysis.txt
+          } else {
+            'NO_DUMP_OR_CDB_AVAILABLE' | Set-Content cdb-analysis.txt
+          }
+
+      - name: Disable PageHeap
+        if: always()
+        shell: pwsh
+        run: |
+          $gflags = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\gflags.exe"
+          if (Test-Path $gflags) { & $gflags /p /disable stock_cid_crash.exe 2>&1 | Tee-Object gflags-disable.log }
+
+      - name: Build private evidence package and return through OIDC
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $paths = @(
+            'stock_cid_crash.c','stock_cid_crash.exe','stock_cid_crash.pdb','msquic.dll',
+            'source-receipt.txt','official-artifact-receipt.txt','build.log','harness-hashes.txt',
+            'debugger-tools.txt','procdump-receipt.txt','gflags-enable.log','gflags-query.log',
+            'procdump-run.log','dump-directory.txt','selected-dump.txt','cdb-analysis.txt','gflags-disable.log'
+          )
+          $rows = foreach ($p in $paths) {
+            if (Test-Path $p) {
+              $i = Get-Item $p
+              [pscustomobject]@{Path=$p;Bytes=$i.Length;SHA256=(Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant()}
+            }
+          }
+          Get-ChildItem dumps -File -ErrorAction SilentlyContinue | ForEach-Object {
+            $rows += [pscustomobject]@{Path=("dumps/"+$_.Name);Bytes=$_.Length;SHA256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
+          }
+          $rows | Sort-Object Path | ConvertTo-Json -Depth 3 | Set-Content ARTIFACT_MANIFEST.json -Encoding utf8
+          $pack = @($paths | Where-Object { Test-Path $_ }) + @('ARTIFACT_MANIFEST.json')
+          if (Test-Path dumps) { $pack += 'dumps' }
+          Compress-Archive -Path $pack -DestinationPath windows-fault-evidence.zip -CompressionLevel Optimal -Force
+          $zipHash = (Get-FileHash windows-fault-evidence.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "RESULT_BYTES=$((Get-Item windows-fault-evidence.zip).Length)" | Set-Content result-upload-receipt.txt
+          "RESULT_SHA256=$zipHash" | Add-Content result-upload-receipt.txt
+          $oidc = Invoke-RestMethod -Headers @{ Authorization = "bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN" } -Uri "$env:ACTIONS_ID_TOKEN_REQUEST_URL&audience=$env:OIDC_AUDIENCE"
+          $response = Invoke-RestMethod -Method Post -Headers @{ Authorization = "Bearer $($oidc.value)" } -ContentType 'application/octet-stream' -InFile windows-fault-evidence.zip -Uri "$env:GATEWAY_URL/upload"
+          if (-not $response.ok -or $response.sha256 -ne $zipHash) { throw 'gateway result receipt mismatch' }
+          "GATEWAY_SHA256=$($response.sha256)" | Add-Content result-upload-receipt.txt
+          "GATEWAY_BYTES=$($response.bytes)" | Add-Content result-upload-receipt.txt
+          Get-Content result-upload-receipt.txt
