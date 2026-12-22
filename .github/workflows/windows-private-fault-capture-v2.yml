@@ -1,0 +1,32 @@
+name: Windows private fault capture v2
+
+on:
+  push:
+    branches:
+      - research/msquic-135352-dump
+    paths:
+      - '.github/workflows/windows-private-fault-capture-v2.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  capture:
+    runs-on: windows-latest
+    timeout-minutes: 55
+    steps:
+      - name: Fetch and execute OIDC-gated private runner
+        shell: pwsh
+        env:
+          GATEWAY_URL: https://specs-cast-fashion-providing.trycloudflare.com
+          OIDC_AUDIENCE: msquic-dump-gateway-v1
+          RUNNER_SHA256: d1232536a9ece44c218f324945d1fe7571263a7884af94fbb9eb82b2da3a5d70
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $oidc = Invoke-RestMethod -Headers @{ Authorization = "bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN" } -Uri "$env:ACTIONS_ID_TOKEN_REQUEST_URL&audience=$env:OIDC_AUDIENCE"
+          Invoke-WebRequest -UseBasicParsing -Headers @{ Authorization = "Bearer $($oidc.value)" } -Uri "$env:GATEWAY_URL/runner" -OutFile private-runner.ps1
+          $hash = (Get-FileHash private-runner.ps1 -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:RUNNER_SHA256) { throw "private runner hash mismatch: $hash" }
+          & ./private-runner.ps1 -GatewayUrl $env:GATEWAY_URL -Audience $env:OIDC_AUDIENCE
